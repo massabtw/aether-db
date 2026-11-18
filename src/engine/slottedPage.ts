@@ -288,11 +288,17 @@ export class SlottedPage {
     const freeSlotIdx = this.findFirstFreeSlotIndex();
     const slotCount = this.view.getUint16(HEADER_SLOT_COUNT_OFFSET, true);
     const lower = this.view.getUint16(HEADER_FREE_LOWER_OFFSET, true);
-    const upper = this.view.getUint16(HEADER_FREE_UPPER_OFFSET, true);
+    let upper = this.view.getUint16(HEADER_FREE_UPPER_OFFSET, true);
 
     const slotCost = freeSlotIdx !== -1 ? 0 : SLOT_ENTRY_SIZE;
     if (upper - lower < tupleBytes.byteLength + slotCost) {
-      return null;
+      // Compact fragmented holes from prior slot deletions before failing.
+      this.defragmentOccupiedTuples();
+      upper = this.view.getUint16(HEADER_FREE_UPPER_OFFSET, true);
+      if (upper - lower < tupleBytes.byteLength + slotCost) {
+        this.updateChecksum();
+        return null;
+      }
     }
 
     const slotIndex = freeSlotIdx !== -1 ? freeSlotIdx : slotCount;
@@ -474,12 +480,20 @@ export class SlottedPage {
       slot.offset + TUPLE_HEADER_SIZE,
       slot.offset + TUPLE_HEADER_SIZE + payloadLen,
     );
-    const parsed = JSON.parse(textDecoder.decode(payloadSlice)) as Record<string, SqlValue>;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(textDecoder.decode(payloadSlice));
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
     return {
       ctid: { pageId, slotIndex: slot.slotIndex },
       xmin,
       xmax: rawXmax === 0 ? null : rawXmax,
-      data: parsed,
+      data: parsed as Record<string, SqlValue>,
     };
   }
 

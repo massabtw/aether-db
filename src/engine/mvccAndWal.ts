@@ -173,7 +173,7 @@ export class TransactionAndRecoveryManager {
       return true;
     }
 
-    const deleterState = this.txTable.get(tuple.xmax)?.state;
+    const deleterState = this.getTxStateForCreator(tuple.xmax);
     const deleterInvisible =
       tuple.xmax !== snapshot.txId &&
       (deleterState !== 'COMMITTED' ||
@@ -498,6 +498,7 @@ export class TransactionAndRecoveryManager {
         entry.lastLsn = rec.lsn;
         entry.undoNextLsn = rec.lsn;
         att.set(rec.txId, entry);
+        this.ensureTxEntry(rec.txId, rec.lsn, 'ACTIVE');
 
         const touchedPages = collectRecordPageIds(rec);
         for (const pid of touchedPages) {
@@ -528,6 +529,7 @@ export class TransactionAndRecoveryManager {
         entry.lastLsn = rec.lsn;
         entry.undoNextLsn = rec.undoNextLsn ?? null;
         att.set(rec.txId, entry);
+        this.ensureTxEntry(rec.txId, rec.lsn, 'ACTIVE');
 
         const touchedPages = collectRecordPageIds(rec);
         for (const pid of touchedPages) {
@@ -553,11 +555,9 @@ export class TransactionAndRecoveryManager {
           rec.type === 'COMMIT' ? 'COMMITTED' : 'ABORTED';
         att.delete(rec.txId);
         winnerSet.add(rec.txId);
-        const existingTx = this.txTable.get(rec.txId);
-        if (existingTx) {
-          existingTx.state = finalState;
-          existingTx.lastLsn = rec.lsn;
-        }
+        const txEntry = this.ensureTxEntry(rec.txId, rec.lsn, finalState);
+        txEntry.state = finalState;
+        txEntry.lastLsn = rec.lsn;
         steps.push({
           phase: 'ANALYSIS',
           lsn: rec.lsn,

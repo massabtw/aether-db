@@ -1303,9 +1303,17 @@ export class HnswVectorIndex {
         `HNSW index "${this.name}" expects ${this.dimensions}D vector, got ${vector.length}D`
       );
     }
-    return vector instanceof Float32Array
+    const out = vector instanceof Float32Array
       ? new Float32Array(vector)
       : Float32Array.from(vector);
+    for (let i = 0; i < out.length; i++) {
+      if (!Number.isFinite(out[i])) {
+        throw new Error(
+          `HNSW index "${this.name}" requires finite vector components (index ${i})`
+        );
+      }
+    }
+    return out;
   }
 
   private computeDistance(a: Float32Array, b: Float32Array): number {

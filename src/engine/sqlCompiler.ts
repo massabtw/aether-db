@@ -715,7 +715,13 @@ class SqlParser {
             if (dimTok.kind !== 'NUMBER') {
               throw new Error(`Expected dimension integer in VECTOR(dim)`);
             }
-            dimensions = Math.max(1, Math.floor(Number(dimTok.value)));
+            const parsedDim = Number(dimTok.value);
+            if (!Number.isInteger(parsedDim) || parsedDim < 1 || parsedDim > 4096) {
+              throw new Error(
+                `VECTOR(dim) dimension must be an integer between 1 and 4096, received ${dimTok.value}`
+              );
+            }
+            dimensions = parsedDim;
             this.expectPunct(')');
           } else {
             dimensions = DEFAULT_VECTOR_DIM;
@@ -1377,20 +1383,36 @@ function resolveColumnValue(
   return foundVal ?? null;
 }
 
-function likeToRegex(pattern: string, caseInsensitive: boolean): RegExp {
-  let regexStr = '^';
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i];
-    if (c === '%') {
-      regexStr += '.*';
-    } else if (c === '_') {
-      regexStr += '.';
+function matchLike(text: string, pattern: string, caseInsensitive: boolean): boolean {
+  const s = caseInsensitive ? text.toLowerCase() : text;
+  const p = caseInsensitive ? pattern.toLowerCase() : pattern;
+  let si = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  // Linear-time wildcard matching immune to ReDoS backtracking.
+  while (si < s.length) {
+    if (pi < p.length && (p[pi] === '_' || p[pi] === s[si])) {
+      si++;
+      pi++;
+    } else if (pi < p.length && p[pi] === '%') {
+      starIdx = pi;
+      matchIdx = si;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      si = matchIdx;
     } else {
-      regexStr += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return false;
     }
   }
-  regexStr += '$';
-  return new RegExp(regexStr, caseInsensitive ? 'is' : 's');
+
+  while (pi < p.length && p[pi] === '%') {
+    pi++;
+  }
+  return pi === p.length;
 }
 
 function compareScalars(a: SqlValue, b: SqlValue): number {
@@ -1469,8 +1491,8 @@ function evalExpression(
       const arr: number[] = [];
       for (const el of expr.elements) {
         const v = evalExpression(el, row, ctx, aggLookup);
-        if (typeof v !== 'number' || Number.isNaN(v)) {
-          throw new Error('Vector literal elements must evaluate to numbers');
+        if (typeof v !== 'number' || !Number.isFinite(v)) {
+          throw new Error('Vector literal elements must evaluate to finite numbers');
         }
         arr.push(v);
       }
@@ -1506,13 +1528,19 @@ function evalExpression(
       const target = evalExpression(expr.expr, row, ctx, aggLookup);
       const low = evalExpression(expr.low, row, ctx, aggLookup);
       const high = evalExpression(expr.high, row, ctx, aggLookup);
-      if (target === null || low === null || high === null) {
-        return null;
+      const geLow =
+        target === null || low === null ? null : compareScalars(target, low) >= 0;
+      const leHigh =
+        target === null || high === null ? null : compareScalars(target, high) <= 0;
+      let andRes: boolean | null;
+      if (geLow === false || leHigh === false) {
+        andRes = false;
+      } else if (geLow === true && leHigh === true) {
+        andRes = true;
+      } else {
+        andRes = null;
       }
-      const geLow = compareScalars(target, low) >= 0;
-      const leHigh = compareScalars(target, high) <= 0;
-      const res = geLow && leHigh;
-      return expr.negated ? !res : res;
+      return expr.negated ? (andRes === null ? null : !andRes) : andRes;
     }
 
     case 'in': {
@@ -1598,9 +1626,9 @@ function evalExpression(
         case '>=':
           return compareScalars(lv, rv) >= 0;
         case 'LIKE':
-          return likeToRegex(String(rv), false).test(String(lv));
+          return matchLike(String(lv), String(rv), false);
         case 'ILIKE':
-          return likeToRegex(String(rv), true).test(String(lv));
+          return matchLike(String(lv), String(rv), true);
       }
     }
   }
@@ -3055,7 +3083,7 @@ class CostBasedOptimizer {
         baseAlias,
         stmt.orderBy[0],
         aliasExprMap,
-        stmt.limit,
+        stmt.distinct ? undefined : stmt.limit,
         baseConjuncts.length > 0 || residualConjuncts.length > 0,
         snapshot,
         ctx
@@ -3210,8 +3238,8 @@ class CostBasedOptimizer {
       );
     }
 
-    // Limit / Offset
-    if (stmt.limit !== undefined || stmt.offset !== undefined) {
+    // Limit / Offset (must run after DISTINCT deduplication when DISTINCT is present)
+    if (!stmt.distinct && (stmt.limit !== undefined || stmt.offset !== undefined)) {
       currentCost += 0.2;
       currentOp = new LimitOperator(
         currentOp,
@@ -3229,7 +3257,7 @@ class CostBasedOptimizer {
       ctx
     );
     currentCost += 0.5;
-    const projOp = new ProjectionOperator(
+    let finalOp: VolcanoOperator = new ProjectionOperator(
       currentOp,
       outputColumns,
       specs,
@@ -3237,8 +3265,18 @@ class CostBasedOptimizer {
       currentCost
     );
 
+    if (stmt.distinct && (stmt.limit !== undefined || stmt.offset !== undefined)) {
+      currentCost += 0.2;
+      finalOp = new LimitOperator(
+        finalOp,
+        stmt.limit ?? Number.MAX_SAFE_INTEGER,
+        stmt.offset ?? 0,
+        currentCost
+      );
+    }
+
     return {
-      root: projOp,
+      root: finalOp,
       columns: outputColumns,
       collectTraces: () => ({
         btreeTrace: indexScanOps.find((op) => op.trace !== null)?.trace ?? undefined,
@@ -4881,6 +4919,13 @@ export class AetherDatabase {
     let updatedCount = 0;
     let lastBTreeTrace = plan.getBTreeTrace();
 
+    // Pre-check First-Updater-Wins / First-Committer-Wins conflicts before mutating any row.
+    for (const row of matchedRows) {
+      if (row.tuple) {
+        this.assertNoWriteWriteConflict(table.schema.name, row.tuple, tx);
+      }
+    }
+
     for (const row of matchedRows) {
       const oldTuple = row.tuple;
       if (!oldTuple) continue;
@@ -4938,7 +4983,7 @@ export class AetherDatabase {
       const beforeImage: TupleRecord = {
         ctid: { ...oldTuple.ctid },
         xmin: oldTuple.xmin,
-        xmax: tx.txId,
+        xmax: oldTuple.xmax,
         data: { ...oldTuple.data },
       };
       const afterImage: TupleRecord = {
@@ -5042,6 +5087,13 @@ export class AetherDatabase {
     const tableIndexes = this.getTableIndexes(table.schema.name);
     const touchedPages = new Set<number>();
     let deletedCount = 0;
+
+    // Pre-check First-Updater-Wins / First-Committer-Wins conflicts before mutating any row.
+    for (const row of matchedRows) {
+      if (row.tuple) {
+        this.assertNoWriteWriteConflict(table.schema.name, row.tuple, tx);
+      }
+    }
 
     for (const row of matchedRows) {
       const tuple = row.tuple;
@@ -5156,7 +5208,13 @@ export class AetherDatabase {
               `VECTOR(${dim}) column '${col.name}' expected ${dim} dimensions, received ${val.length}`
             );
           }
-          return val.map((n) => Number(n));
+          return val.map((n) => {
+            const num = Number(n);
+            if (!Number.isFinite(num)) {
+              throw new Error(`VECTOR column '${col.name}' requires finite numeric components`);
+            }
+            return num;
+          });
         }
         throw new Error(
           `Invalid VECTOR value for column '${col.name}'; expected vector array or text string`
@@ -5289,6 +5347,33 @@ export class AetherDatabase {
     }
   }
 
+  private assertNoWriteWriteConflict(
+    tableName: string,
+    oldTuple: TupleRecord,
+    tx: TransactionInfo
+  ): void {
+    const page = this.bufferPool.fetchPage(oldTuple.ctid.pageId, tableName);
+    let latest: TupleRecord | null = null;
+    try {
+      latest = page.readTuple(oldTuple.ctid.slotIndex);
+    } finally {
+      this.bufferPool.unpinPage(oldTuple.ctid.pageId, false);
+    }
+    if (!latest || latest.xmin !== oldTuple.xmin) {
+      throw new Error(
+        `Serialization failure: tuple (${oldTuple.ctid.pageId}:${oldTuple.ctid.slotIndex}) in '${tableName}' was concurrently modified`
+      );
+    }
+    if (latest.xmax !== null && latest.xmax !== 0 && latest.xmax !== tx.txId) {
+      const xmaxState = this.txManager.getTransaction(latest.xmax)?.state ?? 'COMMITTED';
+      if (xmaxState === 'ACTIVE' || xmaxState === 'COMMITTED') {
+        throw new Error(
+          `Serialization failure: could not serialize access due to concurrent update on '${tableName}' (tx #${latest.xmax} ${xmaxState})`
+        );
+      }
+    }
+  }
+
   private isTupleLiveOrActiveConflict(
     tuple: TupleRecord,
     snapshot: Snapshot
@@ -5298,10 +5383,17 @@ export class AetherDatabase {
       tuple.xmin <= 0
         ? 'COMMITTED'
         : this.txManager.getTransaction(tuple.xmin)?.state ?? 'COMMITTED';
-    if (creatorState === 'ACTIVE' && (tuple.xmax === null || tuple.xmax === 0)) {
-      return true;
+    if (creatorState === 'ABORTED') return false;
+
+    if (tuple.xmax !== null && tuple.xmax !== 0) {
+      if (tuple.xmax === snapshot.txId) return false;
+      const deleterState =
+        this.txManager.getTransaction(tuple.xmax)?.state ?? 'COMMITTED';
+      if (deleterState === 'COMMITTED') return false;
     }
-    return false;
+
+    // Both ACTIVE uncommitted writes and COMMITTED post-snapshot writes conflict on UNIQUE keys.
+    return creatorState === 'ACTIVE' || creatorState === 'COMMITTED';
   }
 
   private getTableIndexes(tableName: string): InternalIndexEntry[] {

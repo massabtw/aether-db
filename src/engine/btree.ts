@@ -76,6 +76,11 @@ export class BTreeIndex {
     this.minKeys = Math.ceil(clampedOrder / 2) - 1;
   }
 
+  private optionalSnapshotAfter(): BTreeSnapshot | undefined {
+    // Avoid O(N^2) full-tree snapshot serialization on every mutation in large trees.
+    return this.nodesById.size <= 256 ? this.getSnapshot() : undefined;
+  }
+
   /**
    * Inserts a (key, ctid) entry into the B+Tree, splitting full leaves and
    * internal ancestors recursively as required.
@@ -100,7 +105,7 @@ export class BTreeIndex {
         pathEdges,
         splitEvents,
         matchedTupleIds: [cloneTupleId(insertedCtid)],
-        snapshotAfter: this.getSnapshot(),
+        snapshotAfter: this.optionalSnapshotAfter(),
       };
     }
 
@@ -121,7 +126,7 @@ export class BTreeIndex {
         pathEdges,
         splitEvents,
         matchedTupleIds: [cloneTupleId(insertedCtid)],
-        snapshotAfter: this.getSnapshot(),
+        snapshotAfter: this.optionalSnapshotAfter(),
       };
     }
 
@@ -140,7 +145,7 @@ export class BTreeIndex {
       pathEdges,
       splitEvents,
       matchedTupleIds: [cloneTupleId(insertedCtid)],
-      snapshotAfter: this.getSnapshot(),
+      snapshotAfter: this.optionalSnapshotAfter(),
     };
   }
 
@@ -167,7 +172,7 @@ export class BTreeIndex {
           pathEdges,
           splitEvents: [],
           matchedTupleIds: [],
-          snapshotAfter: this.getSnapshot(),
+          snapshotAfter: this.optionalSnapshotAfter(),
         },
       };
     }
@@ -187,7 +192,7 @@ export class BTreeIndex {
           pathEdges,
           splitEvents: [],
           matchedTupleIds: [],
-          snapshotAfter: this.getSnapshot(),
+          snapshotAfter: this.optionalSnapshotAfter(),
         },
       };
     }
@@ -203,7 +208,7 @@ export class BTreeIndex {
         pathEdges,
         splitEvents: [],
         matchedTupleIds: ctids.map(cloneTupleId),
-        snapshotAfter: this.getSnapshot(),
+        snapshotAfter: this.optionalSnapshotAfter(),
       },
     };
   }
@@ -242,7 +247,7 @@ export class BTreeIndex {
           pathEdges,
           splitEvents: [],
           matchedTupleIds,
-          snapshotAfter: this.getSnapshot(),
+          snapshotAfter: this.optionalSnapshotAfter(),
         },
       };
     }
@@ -310,7 +315,7 @@ export class BTreeIndex {
         pathEdges,
         splitEvents: [],
         matchedTupleIds,
-        snapshotAfter: this.getSnapshot(),
+        snapshotAfter: this.optionalSnapshotAfter(),
       },
     };
   }
@@ -332,7 +337,7 @@ export class BTreeIndex {
         pathEdges,
         splitEvents: [],
         matchedTupleIds,
-        snapshotAfter: this.getSnapshot(),
+        snapshotAfter: this.optionalSnapshotAfter(),
       };
     }
 
@@ -348,7 +353,7 @@ export class BTreeIndex {
         pathEdges,
         splitEvents: [],
         matchedTupleIds,
-        snapshotAfter: this.getSnapshot(),
+        snapshotAfter: this.optionalSnapshotAfter(),
       };
     }
 
@@ -363,7 +368,7 @@ export class BTreeIndex {
           pathEdges,
           splitEvents: [],
           matchedTupleIds,
-          snapshotAfter: this.getSnapshot(),
+          snapshotAfter: this.optionalSnapshotAfter(),
         };
       }
       matchedTupleIds.push(cloneTupleId(bucket[matchIdx]));
@@ -377,7 +382,7 @@ export class BTreeIndex {
           pathEdges,
           splitEvents: [],
           matchedTupleIds,
-          snapshotAfter: this.getSnapshot(),
+          snapshotAfter: this.optionalSnapshotAfter(),
         };
       }
     } else {
@@ -403,7 +408,7 @@ export class BTreeIndex {
         pathEdges,
         splitEvents: [],
         matchedTupleIds,
-        snapshotAfter: this.getSnapshot(),
+        snapshotAfter: this.optionalSnapshotAfter(),
       };
     }
 
@@ -422,7 +427,7 @@ export class BTreeIndex {
       pathEdges,
       splitEvents: [],
       matchedTupleIds,
-      snapshotAfter: this.getSnapshot(),
+      snapshotAfter: this.optionalSnapshotAfter(),
     };
   }
 
@@ -448,9 +453,10 @@ export class BTreeIndex {
 
     let maxLevel = 0;
     let totalKeys = 0;
+    let head = 0;
 
-    while (queue.length > 0) {
-      const current = queue.shift()!;
+    while (head < queue.length) {
+      const current = queue[head++];
       const { node, level } = current;
       if (level > maxLevel) {
         maxLevel = level;
